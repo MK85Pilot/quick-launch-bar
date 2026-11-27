@@ -12,6 +12,7 @@
   <inputs>
     <input name="showCount" type="bool" label="显示启动次数" default="false" />
     <input name="sortByCount" type="bool" label="按启动次数自动排序" default="false" />
+    <input name="showAllTab" type="bool" label="显示「全部」标签" default="true" />
   </inputs>
 
   <docs><![CDATA[GeekDesk 式快捷启动器：应用、文件、文件夹一键直达。
@@ -484,9 +485,29 @@ function commitEdit() {
 }
 
 function tabsModel() {
-  const names = ["全部"].concat(groupList());
-  if (!names.includes(tab)) tab = "全部";
+  const showAll = !(env.inputs && env.inputs.showAllTab === false);
+  const names = showAll ? ["全部"].concat(groupList()) : groupList();
+  if (!names.length) return [];
+  if (!names.includes(tab)) tab = names[0];
   return names;
+}
+
+function moveGroupTo(dragged, target) {
+  if (dragged === target || dragged === "全部") return;
+  const arr = groupList();
+  const from = arr.indexOf(dragged);
+  if (from === -1) return;
+  arr.splice(from, 1);
+  if (target === "全部") {
+    arr.unshift(dragged); // 全部固定在最前，落点视为置顶
+  } else {
+    const at = arr.indexOf(target);
+    if (at === -1) return;
+    arr.splice(at, 0, dragged);
+  }
+  groupOrder = arr;
+  saveLS();
+  invalidate();
 }
 
 function moveGroup(g, delta) {
@@ -571,24 +592,30 @@ async function launch(it) {
   }
 }
 
-function addPathItem(p) {
-  const path = String(p);
-  if (items.some((i) => i.kind === "path" && i.path === path)) return false;
-  items.push({
-    id: uid(), kind: "path", name: displayName(baseName(path)), path,
-    order: nextOrder(), count: 0, pinned: false, addedAt: Date.now(),
-  });
-  return true;
-}
-
-function addPaths(paths, source, retain) {
-  let added = 0;
-  for (const p of paths || []) if (addPathItem(p)) added++;
-  if (added > 0) {
+function addPaths(paths, source, retain, group) {
+  let added = 0, moved = 0;
+  for (const p of paths || []) {
+    const path = String(p);
+    const existing = items.find((i) => i.kind === "path" && i.path === path);
+    if (existing) {
+      // dropping a known file onto a group tab moves it into that group
+      if (group && existing.group !== group) {
+        existing.group = group;
+        moved++;
+      }
+    } else {
+      items.push({
+        id: uid(), kind: "path", name: displayName(baseName(path)), path,
+        group: group || "", order: nextOrder(), count: 0, pinned: false, addedAt: Date.now(),
+      });
+      added++;
+    }
+  }
+  if (added || moved) {
     touchAll();
     invalidate();
     ensureIcons();
-    $metrix.toast(source + " " + added + " 项");
+    $metrix.toast(source + " " + added + " 项" + (moved ? "，移入分组 " + moved + " 项" : ""));
   }
   // retain only user-granted paths (drop / file dialog); declared-permission
   // paths (directory scan) stay authorized without it and would reject the batch
@@ -640,7 +667,7 @@ function onDrop(ev) {
     invalidate();
     return;
   }
-  addPaths(ev.paths || [], "拖入", true);
+  addPaths(ev.paths || [], "拖入", true, "");
 }
 
 // ------------------------------ UI -----------------------------------------
@@ -737,7 +764,7 @@ function tile(it, idx) {
       ...(dropOn === it.id ? { background: UI.tileDrop } : {}),
       hover: { background: UI.hover },
       pressed: { background: UI.pressed },
-      drag: { id: it.id },
+      drag: { type: "tile", id: it.id },
       onClick: () => launch(it),
       contextMenu: tileMenu(it),
       onDragOver: (ev) => {
@@ -752,7 +779,7 @@ function tile(it, idx) {
       },
       onDrop: (ev) => {
         if (dropOn === it.id) dropOn = null;
-        const dragId = ev && ev.kind === "local" && ev.value && ev.value.id;
+        const dragId = ev && ev.kind === "local" && ev.value && ev.value.type === "tile" && ev.value.id;
         if (dragId && dragId !== it.id) {
           const vis = filteredItems();
           const from = vis.findIndex((i) => i.id === dragId);
@@ -809,10 +836,12 @@ function tabsRow() {
       return h("Box", {
         key: "tb-" + n,
         radius: 8, padding: 5, paddingLeft: 10, paddingRight: 10,
-        ...(drop ? { background: "accentSubtle" } : {}),
+        ...(drop ? { background: UI.tabDrop } : {}),
         hover: { background: UI.hover },
         pressed: { background: UI.pressed },
-        tooltip: "拖拽磁贴到这里完成分组",
+        tooltip: "拖入磁贴或文件完成分组；拖动标签调整分组顺序",
+        drag: { type: "tab", name: n },
+        dropFiles: true,
         onClick: () => { tab = n; invalidate(); },
         onDragOver: (ev) => {
           const over = !!(ev && ev.over);
@@ -826,14 +855,19 @@ function tabsRow() {
         },
         onDrop: (ev) => {
           if (dropTab === n) dropTab = null;
-          const dragId = ev && ev.kind === "local" && ev.value && ev.value.id;
-          if (dragId) {
-            const it = items.find((i) => i.id === dragId);
-            if (it) {
-              it.group = n === "全部" ? "" : n;
-              touch(it);
-              tab = n; // follow the tile into its new group view
+          if (ev && ev.kind === "local" && ev.value) {
+            if (ev.value.type === "tab" && ev.value.name && ev.value.name !== n) {
+              moveGroupTo(ev.value.name, n); // tab onto tab: reorder groups
+            } else if (ev.value.id) {
+              const it = items.find((i) => i.id === ev.value.id);
+              if (it) {
+                it.group = n === "全部" ? "" : n;
+                touch(it);
+                tab = n; // follow the tile into its new group view
+              }
             }
+          } else if (ev && ev.kind === "files") {
+            addPaths(ev.paths || [], "拖入", true, n === "全部" ? "" : n);
           }
           invalidate();
         },
