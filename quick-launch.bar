@@ -41,20 +41,9 @@ let loaded = false;
 let seq = 0;
 let env = {}; // latest render env (inputs, viewport)
 let searchQ = "";
-let confirmClear = false;
 let dropOn = null;       // tile id currently highlighted as local-drag drop target
 let tab = "全部";         // selected group tab
-let groupingItem = null; // item pending a group assignment
-let groupDraft = "";
-let menuFor = null;         // id / "__root" of the node showing the styled popover menu
 let dropTab = null;         // group tab currently highlighted as drop target
-let editItem = null;        // item being renamed / icon-edited
-let editName = "";
-let editIcon = "";
-let editBg = "";
-let newGroupMode = false;
-let newGroupName = "";
-let sortGroupsOpen = false; // group priority editor
 let groupOrder = [];        // persisted group priority
 let debugReport = null;  // set by the debug-sql event (temporary diagnostics)
 let darkMode = false;    // follows system prefers-color-scheme
@@ -463,29 +452,7 @@ function groupList() {
   return ordered;
 }
 
-function commitNewGroup() {
-  const g = (newGroupName || "").trim();
-  if (g && groupOrder.indexOf(g) === -1) {
-    groupOrder.push(g);
-    saveLS();
-    tab = g;
-  }
-  newGroupMode = false;
-  newGroupName = "";
-  invalidate();
-}
 
-function commitEdit() {
-  if (editItem) {
-    if (editName.trim()) editItem.name = editName.trim();
-    editItem.customIcon = editIcon.trim();
-    editItem.iconBg = editBg.trim();
-    touch(editItem);
-    ensureIcons();
-  }
-  editItem = null;
-  invalidate();
-}
 
 function tabsModel() {
   const showAll = !(env.inputs && env.inputs.showAllTab === false);
@@ -513,46 +480,8 @@ function moveGroupTo(dragged, target) {
   invalidate();
 }
 
-function moveGroup(g, delta) {
-  const arr = groupList();
-  const i = arr.indexOf(g);
-  const j = i + delta;
-  if (i === -1 || j < 0 || j >= arr.length) return;
-  arr.splice(j, 0, arr.splice(i, 1)[0]);
-  groupOrder = arr;
-  saveLS();
-  invalidate();
-}
 
-function assignGroup(it, g) {
-  it.group = g;
-  touch(it);
-  invalidate();
-}
 
-function commitGroup() {
-  if (groupingItem) {
-    groupingItem.group = (groupDraft || "").trim();
-    touch(groupingItem);
-  }
-  groupingItem = null;
-  invalidate();
-}
-
-function moveMenu(it) {
-  const list = [];
-  for (const g of groupList()) {
-    list.push({ label: g + (it.group === g ? " ✓" : ""), onClick: () => assignGroup(it, g) });
-  }
-  if (it.group) list.push({ label: "未分组", onClick: () => assignGroup(it, "") });
-  if (list.length) list.push({ separator: true });
-  list.push({
-    label: "新建分组…",
-    onClick: () => { groupingItem = it; groupDraft = it.group || ""; invalidate(); },
-  });
-  list.push({ label: "分组排序…", onClick: () => { sortGroupsOpen = true; invalidate(); } });
-  return list;
-}
 
 // ------------------------------ actions ------------------------------------
 
@@ -654,14 +583,6 @@ async function copyRef(it) {
   }
 }
 
-function clearAll() {
-  items = [];
-  searchQ = "";
-  tab = "全部";
-  confirmClear = false;
-  markClear();
-  invalidate();
-}
 
 
 function onDrop(ev) {
@@ -714,80 +635,10 @@ function tileIcon(it, idx) {
 
 // move one visible position forward/backward (grid has no native drag; keep
 // reordering available via the context menu)
-function moveStep(it, delta) {
-  const vis = filteredItems();
-  const idx = vis.findIndex((i) => i.id === it.id);
-  if (idx === -1) return;
-  const to = idx + delta;
-  if (to < 0 || to >= vis.length) return;
-  applyReorder([idx], to);
-}
 
-function menuRow(label, onClick, danger) {
-  return h("Row", {
-    radius: 5, padding: 9, paddingLeft: 10, paddingRight: 10,
-    hover: { background: UI.menuHover },
-    onClick: () => {
-      menuFor = null;
-      invalidate();
-      onClick();
-    },
-  },
-    h("Text", { text: label, fontSize: 12, tw: danger ? "text-[#C0554E]" : UI.menuTextTw }));
-}
 
-function tileMenuItems(it) {
-  const items = [menuRow("打开", () => launch(it))];
-  if (it.kind === "path") {
-    items.push(menuRow("在文件夹中显示", async () => {
-      try { await $metrix.showItemInFolder(it.path); }
-      catch (e) { $metrix.toast("失败：" + msg(e)); }
-    }));
-  }
-  items.push(menuRow("重命名…", () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; }));
-  items.push(menuRow("选择图标…", () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; }));
-  items.push(menuRow(it.pinned ? "取消置顶" : "置顶", () => togglePin(it)));
-  items.push(menuRow("分组…", () => { groupingItem = it; groupDraft = it.group || ""; }));
-  items.push(menuRow("前移一位", () => moveStep(it, -1)));
-  items.push(menuRow("后移一位", () => moveStep(it, 1)));
-  items.push({ separator: true });
-  items.push(menuRow("移除", () => removeItem(it), true));
-  return items;
-}
-
-function rootMenuItems() {
-  const groups = groupList();
-  return [
-    menuRow("添加分组…", () => { newGroupMode = true; newGroupName = ""; }),
-    menuRow("分组排序…", () => { sortGroupsOpen = true; }),
-    { separator: true },
-    menuRow("清空全部…", () => { confirmClear = true; }, items.length > 0),
-  ];
-}
 
 // styled popover menu anchored to the right-clicked node
-function popoverNode() {
-  if (!menuFor) return null;
-  let entries = null;
-  if (menuFor === "__root") entries = rootMenuItems();
-  else {
-    const it = items.find((i) => i.id === menuFor);
-    if (!it) { menuFor = null; return null; }
-    entries = tileMenuItems(it);
-  }
-  const rows = entries.map((m, i) => m.separator
-    ? h("Divider", { key: "sep-" + i })
-    : Object.assign(m, { key: "mi-" + i }));
-  return h("Popover", {
-    open: true, anchor: menuFor,
-    onDismiss: () => { menuFor = null; invalidate(); },
-  },
-    h("Box", {
-      background: UI.menuBg, border: [1, UI.menuBorder], radius: 9, padding: 5, minWidth: 150,
-      shadow: { x: 0, y: 8, blur: 25, spread: 0, color: "#0000001F" },
-    },
-      h("Column", { gap: 2 }, rows)));
-}
 
 // chrome-less tile: transparent, light-gray hover, icon + small gray label
 function tile(it, idx) {
@@ -808,7 +659,6 @@ function tile(it, idx) {
       pressed: { background: UI.pressed },
       drag: { type: "tile", id: it.id },
       onClick: () => launch(it),
-      onRightClick: () => { menuFor = it.id; invalidate(); },
       onDragOver: (ev) => {
         const over = !!(ev && ev.over);
         if (over && dropOn !== it.id) {
@@ -836,7 +686,10 @@ function tile(it, idx) {
         invalidate();
       },
     },
-    h("Column", { padding: 9, paddingTop: 10, gap: 8, alignItems: "center" }, children)
+    h("Column", {
+      padding: 9, paddingTop: 10, gap: 8, alignItems: "center",
+      onClick: () => launch(it),
+    }, children)
   );
 }
 
@@ -922,10 +775,6 @@ function tabsRow() {
   );
 }
 
-function cardRow(children) {
-  return h("Box", { radius: 9, background: UI.cardBg, border: [1, UI.cardBorder] },
-    h("Row", { padding: 10, gap: 8, alignItems: "center" }, children));
-}
 
 function mainView() {
   const list = filteredItems();
@@ -948,83 +797,6 @@ function mainView() {
 
   const content = h("Column", { grow: 1, minHeight: 0, gap: 10 });
   const push = (n) => { if (n) content.children.push(n); };
-  if (groupingItem) {
-    push(cardRow([
-      h("Text", { text: "「" + groupingItem.name + "」的分组：", fontSize: 12, tw: UI.cardTextTw }),
-      h("TextInput", {
-        value: groupDraft, placeholder: "输入分组名称，留空为未分组",
-        onChange: (v) => { groupDraft = v || ""; },
-        onSubmit: () => commitGroup(),
-      }),
-      h("PrimaryButton", { text: "确定", onClick: () => commitGroup() }),
-      h("Button", { text: "取消", onClick: () => { groupingItem = null; invalidate(); } })
-    ]));
-  }
-  if (newGroupMode) {
-    push(cardRow([
-      h("Text", { text: "新分组名称：", fontSize: 12, tw: UI.cardTextTw }),
-      h("TextInput", {
-        value: newGroupName, placeholder: "输入分组名称",
-        grow: 1, fillWidth: true,
-        onChange: (v) => { newGroupName = v || ""; },
-        onSubmit: () => commitNewGroup(),
-      }),
-      h("PrimaryButton", { text: "确定", onClick: () => commitNewGroup() }),
-      h("Button", { text: "取消", onClick: () => { newGroupMode = false; invalidate(); } })
-    ]));
-  }
-  if (editItem) {
-    push(h("Box", { radius: 9, background: UI.cardBg, border: [1, UI.cardBorder] },
-      h("Column", { padding: 10, gap: 8 },
-        h("Row", { gap: 8, alignItems: "center" },
-          h("TextInput", {
-            value: editName, grow: 1, fillWidth: true, background: UI.panelBg,
-            onChange: (v) => { editName = v || ""; },
-            onSubmit: () => commitEdit(),
-          }),
-          h("PrimaryButton", { text: "确定", onClick: () => commitEdit() }),
-          h("Button", { text: "取消", onClick: () => { editItem = null; invalidate(); } })),
-        h("Row", { gap: 8, alignItems: "center" },
-          h("Text", { text: "图标", fontSize: 12, tw: UI.cardTextTw }),
-          h("TextInput", {
-            value: editIcon, placeholder: "Iconify 名称（如 ri:chrome-line），留空为默认",
-            placeholderColor: UI.dimHex, grow: 1, fillWidth: true, background: UI.panelBg,
-            onChange: (v) => { editIcon = v || ""; },
-            onSubmit: () => commitEdit(),
-          })),
-        h("Row", { gap: 8, alignItems: "center" },
-          h("Text", { text: "底色", fontSize: 12, tw: UI.cardTextTw }),
-          h("ColorPicker", {
-            value: editBg || "#EAF0F7",
-            onChange: (v) => { editBg = typeof v === "string" ? v : ""; invalidate(); },
-          }),
-          h("Button", { text: "清除底色", onClick: () => { editBg = ""; invalidate(); } }))
-      )));
-  }
-  if (sortGroupsOpen) {
-    const gs = groupList();
-    const rows = gs.map((g, i) => h("Row", { key: "go-" + g, gap: 6, alignItems: "center" },
-      h("Text", { text: String(i + 1) + ". " + g, fontSize: 12, grow: 1, tw: UI.cardTextTw }),
-      h("Button", { text: "↑", disabled: i === 0, onClick: () => moveGroup(g, -1) }),
-      h("Button", { text: "↓", disabled: i === gs.length - 1, onClick: () => moveGroup(g, 1) })
-    ));
-    push(h("Box", { radius: 9, background: UI.cardBg, border: [1, UI.cardBorder] },
-      h("Column", { padding: 10, gap: 8 },
-        h("Text", { text: "分组排序（优先级从上到下）", fontSize: 12, tw: UI.cardTextTw }),
-        h("Column", { gap: 6 }, rows),
-        h("Row", { gap: 8, alignItems: "center" },
-          h("Spacer"),
-          h("Button", { text: "完成", onClick: () => { sortGroupsOpen = false; invalidate(); } }))
-      )));
-  }
-  if (confirmClear) {
-    push(cardRow([
-      h("Text", { text: "确认移除全部 " + items.length + " 项？", fontSize: 12, tw: UI.cardTextTw }),
-      h("Spacer"),
-      h("Button", { text: "取消", onClick: () => { confirmClear = false; invalidate(); } }),
-      h("PrimaryButton", { text: "清空", onClick: clearAll })
-    ]));
-  }
 
   const tabs = tabsRow();
   if (tabs) push(tabs);
@@ -1041,13 +813,7 @@ function mainView() {
     background: UI.panelBg, border: [1, UI.panelBorder], radius: 17,
     fill: true, minHeight: 0,
     dropFiles: true, onDrop,
-    onRightClick: () => {
-      if (!menuFor) {
-        menuFor = "__root";
-        invalidate();
-      }
-    },
-    shortcuts: { "Escape": () => { searchQ = ""; confirmClear = false; groupingItem = null; sortGroupsOpen = false; newGroupMode = false; editItem = null; menuFor = null; invalidate(); } },
+    shortcuts: { "Escape": () => { searchQ = ""; invalidate(); } },
   }, [searchRow, content]);
 }
 
@@ -1081,12 +847,10 @@ export default {
     // bootstrap() is driven by the awaited lifecycle "start" hook; render is
     // synchronous and must not start SQLite I/O that would be canceled
     const inner = mainView();
-    const pop = popoverNode();
-    // wrapper owns the window preferred size so opening the popover
-    // never changes the panel geometry
+    // wrapper owns the window preferred size
     const panel = h("Column", {
       fill: true, minHeight: 0, preferredWidth: 510, preferredHeight: 430,
-    }, inner, pop);
+    }, inner);
     return {
       tray: trayModel(),
       panel: panel,
@@ -1158,8 +922,6 @@ export default {
       debugReport = "import:" + added;
       $metrix.log("import-items:", debugReport);
       invalidate();
-    } else if (name === "debug-open") {
-      await $metrix.panel.open();
     } else if (name === "debug-clear") {
       debugReport = null;
       invalidate();
