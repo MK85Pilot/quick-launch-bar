@@ -1158,6 +1158,8 @@ export default {
       debugReport = "import:" + added;
       $metrix.log("import-items:", debugReport);
       invalidate();
+    } else if (name === "debug-open") {
+      await $metrix.panel.open();
     } else if (name === "debug-clear") {
       debugReport = null;
       invalidate();
