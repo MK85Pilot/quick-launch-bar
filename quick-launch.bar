@@ -1,0 +1,1114 @@
+<bar protocol-version="0" version="1.0.0" id="quick-launch" title="Quick Launch"
+     description="GeekDesk-style launcher: app / file / URL tiles in the menu bar or screen sidebar."
+     icon="ri:rocket-line" category="tools" license="MIT"
+     refresh="0" material="solid" placements="menubar" open-mode="flyout">
+  <locale lang="zh-Hans" title="快速启动" description="GeekDesk 式快捷启动器：把应用、文件、文件夹和网址变成菜单栏 / 屏幕侧栏里的图标磁贴，点击即启动。" />
+
+  <permissions>
+    <file path="C:/Users/你的用户名/Desktop/" />
+    <file path="C:/Users/Public/Desktop/" />
+  </permissions>
+
+  <inputs>
+    <input name="showCount" type="bool" label="显示启动次数" default="false" />
+    <input name="sortByCount" type="bool" label="按启动次数自动排序" default="false" />
+  </inputs>
+
+  <docs><![CDATA[GeekDesk 式快捷启动器：应用、文件、文件夹一键直达。
+
+- 添加：把应用 / 文件 / 文件夹拖进面板，建议把面板打开方式设为「窗口」，拖拽时不会失焦隐藏。
+- 管理：右键磁贴可打开、置顶、移动到分组、排列顺序、移除；顶部选项卡按分组筛选；搜索框回车启动第一个匹配项。
+- 数据保存在本机（SQLite），重启不丢失；图标在每次启动后自动重新加载。
+- 更新请勿删除重装（会清空数据），使用本地 API 原地更新即可。
+
+权限：shell（启动与图标）、SQLite 与本地存储（记住磁贴）、对话框、剪贴板。数据仅保存在本机。
+]]></docs>
+
+  <script apis="shell localStorage sqlite dialog clipboard match-media"><![CDATA[
+// ---------------------------------------------------------------------------
+// Quick Launch: GeekDesk-style launcher
+// items: [{id, kind: "path"|"url"|"app", name, path?, url?, app?, count,
+//          pinned, addedAt, lastLaunch, icon?(transient), iconFailed?(transient)}]
+// ---------------------------------------------------------------------------
+
+const ICON_SIZE = 64;
+const MAX_ICONS = 150;
+const TOP_MENU = 10;
+
+let items = [];
+let loaded = false;
+let seq = 0;
+let env = {}; // latest render env (inputs, viewport)
+let searchQ = "";
+let confirmClear = false;
+let dropOn = null;       // tile id currently highlighted as local-drag drop target
+let tab = "全部";         // selected group tab
+let groupingItem = null; // item pending a group assignment
+let groupDraft = "";
+let dropTab = null;         // group tab currently highlighted as drop target
+let editItem = null;        // item being renamed / icon-edited
+let editName = "";
+let editIcon = "";
+let editBg = "";
+let newGroupMode = false;
+let newGroupName = "";
+let sortGroupsOpen = false; // group priority editor
+let groupOrder = [];        // persisted group priority
+let debugReport = null;  // set by the debug-sql event (temporary diagnostics)
+let darkMode = false;    // follows system prefers-color-scheme
+let UI = {};             // active palette, refreshed on every render
+
+function applyPalette() {
+  UI = darkMode ? {
+    panelBg: "#1E1F23", panelBorder: "#313237",
+    hover: "#26272B", pressed: "#2E2F34",
+    nameTw: "text-[#D6D7DA]", mutedTw: "text-[#8E8F95]", dimTw: "text-[#77787E]",
+    dimHex: "#77787E",
+    cardBg: "#26272B", cardBorder: "#34353A", cardTextTw: "text-[#C9CACD]",
+    tileDrop: "#26303D", tabDrop: "#26272B",
+    tabSelTw: "text-[#ECECEC]", tabUnTw: "text-[#9A9AA0]",
+    searchBg: "#1E1F23",
+  } : {
+    panelBg: "#FAFAFA", panelBorder: "#E7E7E9",
+    hover: "#F0F0F1", pressed: "#EAEAEC",
+    nameTw: "text-[#73747A]", mutedTw: "text-[#A5A5AA]", dimTw: "text-[#B2B2B6]",
+    dimHex: "#B2B2B6",
+    cardBg: "#F6F6F7", cardBorder: "#E9E9EB", cardTextTw: "text-[#555555]",
+    tileDrop: "#E3EDFB", tabDrop: "#F0F0F1",
+    tabSelTw: "text-[#292A2E]", tabUnTw: "text-[#73747A]",
+    searchBg: "#FAFAFA",
+  };
+}
+
+// "已安装应用" sheet
+let installedApps = [];
+let appsPromise = null;
+
+let iconsRunning = false;
+
+const uid = () => Date.now().toString(36) + "-" + (seq++).toString(36);
+const invalidate = () => $metrix.invalidate();
+const msg = (e) => (e && e.message) ? e.message : String(e);
+
+function baseName(p) {
+  const parts = String(p).replace(/[\\/]+$/, "").split(/[\\/]/);
+  return parts[parts.length - 1] || String(p);
+}
+function displayName(n) {
+  return String(n).replace(/\.(lnk|url|app|desktop|command)$/i, "");
+}
+
+// ------------------------------ persistence -------------------------------
+// SQLite is the source of truth (survives Worker rebuild & app restart).
+// localStorage stays as a write-through mirror: it seeds first run / migration
+// and takes over when SQLite is unavailable (browser playground).
+
+const STORE_KEY = "quick-launch.items.v1";
+const DB_NAME = "quick-launch";
+const UPSERT_SQL =
+  "INSERT OR REPLACE INTO items (id, kind, name, path, url, grp, ord, count, pinned, added_at, last_launch, icn, icnbg) " +
+  "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+const SELECT_SQL =
+  "SELECT id, kind, name, path, url, grp, ord, count, pinned, added_at, last_launch, icn, icnbg FROM items";
+
+let db = null;
+let dbReady = null;
+let dirty = {};        // id -> item pending upsert
+let deletedIds = [];   // ids pending delete
+let clearFlag = false; // pending DELETE all
+let flushTimer = null;
+let flushChain = Promise.resolve();
+let bootstrapPromise = null;
+
+function bindArgs(it) {
+  return [it.id, it.kind, it.name, it.path || null, it.url || null, it.group || "",
+    typeof it.order === "number" ? it.order : -1,
+    it.count | 0, it.pinned ? 1 : 0, it.addedAt || 0, it.lastLaunch || 0,
+    it.customIcon || null, it.iconBg || null];
+}
+
+function rowToItem(r) {
+  return {
+    id: String(r.id),
+    kind: r.kind === "app" ? "app" : (r.kind === "url" ? "url" : "path"),
+    name: String(r.name),
+    path: r.path || undefined,
+    url: r.url || undefined,
+    group: typeof r.grp === "string" ? r.grp : "",
+    order: typeof r.ord === "number" && r.ord >= 0 ? r.ord : undefined,
+    customIcon: typeof r.icn === "string" ? r.icn : "",
+    iconBg: typeof r.icnbg === "string" ? r.icnbg : "",
+    app: r.kind === "app" ? { token: null } : undefined,
+    count: Number(r.count) || 0,
+    pinned: !!r.pinned,
+    addedAt: Number(r.added_at) || 0,
+    lastLaunch: Number(r.last_launch) || 0,
+  };
+}
+
+function saveLS() {
+  try {
+    localStorage.setItem("quick-launch.groupOrder.v1", JSON.stringify(groupOrder));
+    localStorage.setItem(STORE_KEY, JSON.stringify(items.map((i) => ({
+      id: i.id, kind: i.kind, name: i.name, path: i.path, url: i.url, group: i.group || "",
+      order: typeof i.order === "number" ? i.order : -1,
+      count: i.count || 0, pinned: !!i.pinned, addedAt: i.addedAt || 0,
+      lastLaunch: i.lastLaunch || 0, customIcon: i.customIcon || "", iconBg: i.iconBg || "",
+    }))));
+  } catch (e) { $metrix.log("localStorage write failed:", msg(e)); }
+}
+
+function ensureDb() {
+  if (!dbReady) {
+    dbReady = (async () => {
+      try {
+        const d = await $metrix.sqlite.open(DB_NAME);
+        await d.prepare(
+          "CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL," +
+          " path TEXT, url TEXT, grp TEXT NOT NULL DEFAULT '', ord INTEGER NOT NULL DEFAULT -1," +
+          " icn TEXT, icnbg TEXT," +
+          " count INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0," +
+          " added_at INTEGER NOT NULL DEFAULT 0, last_launch INTEGER NOT NULL DEFAULT 0)"
+        ).run();
+        // migrate databases created before grouping / manual ordering existed
+        await d.prepare("ALTER TABLE items ADD COLUMN grp TEXT NOT NULL DEFAULT ''").run().catch(() => {});
+        await d.prepare("ALTER TABLE items ADD COLUMN ord INTEGER NOT NULL DEFAULT -1").run().catch(() => {});
+        await d.prepare("ALTER TABLE items ADD COLUMN icn TEXT").run().catch(() => {});
+        await d.prepare("ALTER TABLE items ADD COLUMN icnbg TEXT").run().catch(() => {});
+        db = d;
+        return d;
+      } catch (e) {
+        $metrix.log("sqlite unavailable, using localStorage only:", msg(e));
+        return null;
+      }
+    })();
+  }
+  return dbReady;
+}
+
+function scheduleFlush() {
+  if (flushTimer) return;
+  flushTimer = setTimeout(() => { flushTimer = null; flush(); }, 30);
+}
+
+function flush() {
+  const ups = Object.values(dirty); dirty = {};
+  const dels = deletedIds; deletedIds = [];
+  const doClear = clearFlag; clearFlag = false;
+  if (!db) {
+    if (doClear) clearFlag = true; // not open yet (or unavailable): keep pending
+    for (const i of ups) dirty[i.id] = i;
+    deletedIds.push(...dels);
+    return;
+  }
+  if (!ups.length && !dels.length && !doClear) return;
+  const run = async () => {
+    try {
+      const stmts = [];
+      if (doClear) stmts.push(db.prepare("DELETE FROM items"));
+      for (const id of dels) stmts.push(db.prepare("DELETE FROM items WHERE id = ?").bind(id));
+      for (const it of ups) stmts.push(db.prepare(UPSERT_SQL).bind(...bindArgs(it)));
+      // batch accepts at most 100 statements
+      for (let off = 0; off < stmts.length; off += 100) {
+        await db.batch(stmts.slice(off, off + 100));
+      }
+    } catch (e) {
+      $metrix.log("sqlite flush failed:", msg(e));
+    }
+  };
+  // connections serialize; explicit chain keeps ordering deterministic
+  flushChain = flushChain.then(run, run);
+}
+
+function touch(it) {
+  if (!it) return;
+  dirty[it.id] = it;
+  saveLS();
+  scheduleFlush();
+}
+
+function touchAll() {
+  for (const i of items) dirty[i.id] = i;
+  saveLS();
+  scheduleFlush();
+}
+
+function dropItem(it) {
+  if (!it) return;
+  delete dirty[it.id];
+  deletedIds.push(it.id);
+  saveLS();
+  scheduleFlush();
+}
+
+function markClear() {
+  clearFlag = true;
+  dirty = {};
+  deletedIds = [];
+  saveLS();
+  scheduleFlush();
+}
+
+function bootstrap() {
+  if (!bootstrapPromise) {
+    bootstrapPromise = (async () => {
+      try {
+        const go = localStorage.getItem("quick-launch.groupOrder.v1");
+        if (go) groupOrder = JSON.parse(go) || [];
+      } catch (e) { groupOrder = []; }
+      let fromDb = false;
+      try {
+        const d = await ensureDb();
+        if (d) {
+          const res = await d.prepare(SELECT_SQL).all();
+          const rows = (res && res.results) || [];
+          if (rows.length) {
+            items = rows.map(rowToItem);
+            fromDb = true;
+          }
+        }
+      } catch (e) {
+        $metrix.log("sqlite load failed:", msg(e));
+      }
+      if (!fromDb) {
+        // first run on SQLite, or migration from the localStorage-only version
+        try {
+          const raw = localStorage.getItem(STORE_KEY);
+          const arr = raw ? JSON.parse(raw) : [];
+          if (Array.isArray(arr)) {
+            items = arr.filter((i) => i && i.kind && i.name).map((i) => ({
+              id: i.id || uid(),
+              kind: i.kind === "app" ? "app" : (i.kind === "url" ? "url" : "path"),
+              name: String(i.name),
+              path: typeof i.path === "string" ? i.path : undefined,
+              url: typeof i.url === "string" ? i.url : undefined,
+              app: i.kind === "app" ? { token: null } : undefined,
+              count: Number(i.count) || 0,
+              pinned: !!i.pinned,
+              group: typeof i.group === "string" ? i.group : "",
+              order: typeof i.order === "number" ? i.order : undefined,
+              customIcon: typeof i.customIcon === "string" ? i.customIcon : "",
+              iconBg: typeof i.iconBg === "string" ? i.iconBg : "",
+              addedAt: Number(i.addedAt) || 0,
+              lastLaunch: Number(i.lastLaunch) || 0,
+            }));
+            if (items.length) touchAll(); // migrate into SQLite when available
+          }
+        } catch (e) {
+          $metrix.log("localStorage load failed:", msg(e));
+          items = [];
+        }
+      }
+      loaded = true;
+      normalizeOrder(); // assign explicit sequence to legacy rows without one
+      invalidate();
+      scheduleFlush(); // drain writes queued before the database was ready
+    })();
+  }
+  return bootstrapPromise;
+}
+
+// ------------------------------ app tokens --------------------------------
+// shell.installedApps tokens are invalidated by re-enumeration, so enumerate
+// at most once per Worker session and re-resolve stored app items by name.
+
+function normalizeApps(raw) {
+  const arr = Array.isArray(raw) ? raw : (raw && (raw.apps || raw.items)) || [];
+  return arr
+    .map((e) => ({
+      name: String((e && (e.name ?? e.title ?? e.label)) || "应用"),
+      token: e && (e.token ?? e.id ?? e.appToken),
+    }))
+    .filter((a) => a.token != null && a.token !== "");
+}
+
+function ensureApps() {
+  if ($metrix.platform === "js") return null; // installedApps unavailable in playground/check
+  if (!appsPromise) {
+    appsPromise = (async () => {
+      try {
+        installedApps = normalizeApps(await $metrix.system("shell.installedApps"));
+        let changed = false;
+        for (const it of items) {
+          if (it.kind !== "app") continue;
+          const match = installedApps.find((a) => a.name === it.name);
+          it.app = { token: match ? match.token : null };
+          it.unavailable = !match;
+          changed = true;
+        }
+        if (changed) invalidate();
+      } catch (e) {
+        $metrix.log("installedApps failed:", msg(e));
+      }
+      return installedApps;
+    })();
+  }
+  return appsPromise;
+}
+
+// ------------------------------ icons --------------------------------------
+
+async function ensureIcons() {
+  if (iconsRunning) return;
+  if ($metrix.platform === "js") return; // no host icons in playground/check
+  iconsRunning = true;
+  try {
+    const targets = sortedItems().filter((i) => !i.icon && !i.iconFailed).slice(0, MAX_ICONS);
+    let done = 0;
+    for (const it of targets) {
+      try {
+        let src = null;
+        if (it.kind === "path") {
+          src = await $metrix.system("shell.fileIcon", { path: it.path, size: ICON_SIZE });
+        } else if (it.kind === "app" && it.app && it.app.token) {
+          src = await $metrix.system("shell.appIcon", { token: it.app.token, size: ICON_SIZE });
+        }
+        if (typeof src === "string" && src) it.icon = src;
+        else it.iconFailed = true;
+      } catch (e) {
+        it.iconFailed = true;
+      }
+      if (++done % 6 === 0) invalidate();
+    }
+  } finally {
+    iconsRunning = false;
+    invalidate();
+  }
+}
+
+// ------------------------------ ordering -----------------------------------
+
+function sortedItems() {
+  const byCount = !!(env.inputs && env.inputs.sortByCount);
+  return items.slice().sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    if (byCount) {
+      if ((b.count || 0) !== (a.count || 0)) return (b.count || 0) - (a.count || 0);
+      if ((b.lastLaunch || 0) !== (a.lastLaunch || 0)) return (b.lastLaunch || 0) - (a.lastLaunch || 0);
+      return a.name.localeCompare(b.name);
+    }
+    const oa = typeof a.order === "number" ? a.order : Number.MAX_SAFE_INTEGER;
+    const ob = typeof b.order === "number" ? b.order : Number.MAX_SAFE_INTEGER;
+    if (oa !== ob) return oa - ob;
+    if ((b.count || 0) !== (a.count || 0)) return (b.count || 0) - (a.count || 0);
+    if ((b.lastLaunch || 0) !== (a.lastLaunch || 0)) return (b.lastLaunch || 0) - (a.lastLaunch || 0);
+    return a.name.localeCompare(b.name);
+  });
+}
+
+function nextOrder() {
+  let max = -1;
+  for (const i of items) if (typeof i.order === "number" && i.order > max) max = i.order;
+  return max + 1;
+}
+
+function normalizeOrder() {
+  if (!items.some((i) => typeof i.order !== "number")) return;
+  sortedItems().forEach((it, idx) => { it.order = idx; });
+  touchAll();
+}
+
+// controlled drag reorder within the visible list (tabs/search respected);
+// hidden items keep their relative positions
+function applyReorder(rows, to) {
+  const vis = filteredItems();
+  if (!rows || !rows.length || to == null) return;
+  const moving = rows.map((i) => vis[i]).filter(Boolean);
+  if (!moving.length) return;
+  const remaining = vis.filter((_, idx) => rows.indexOf(idx) === -1);
+  const at = Math.max(0, Math.min(to, remaining.length));
+  const newVis = remaining.slice(0, at).concat(moving, remaining.slice(at));
+  const map = new Map();
+  vis.forEach((item, i) => map.set(item, newVis[i]));
+  const oldGlobal = sortedItems();
+  oldGlobal.forEach((item, i) => {
+    const replaced = map.get(item);
+    if (replaced) replaced.order = i;
+  });
+  touchAll();
+  invalidate();
+}
+
+function matches(it, q) {
+  if (!q) return true;
+  const hay = (it.name + " " + (it.path || "") + " " + (it.url || "")).toLowerCase();
+  return hay.includes(q.toLowerCase());
+}
+
+function filteredItems() {
+  return sortedItems().filter((i) => matches(i, searchQ) && tabMatch(i) && !i.unavailable);
+}
+
+function tabMatch(i) {
+  if (tab === "全部") return true;
+  return i.group === tab;
+}
+
+function groupList() {
+  const seen = [];
+  for (const i of sortedItems()) {
+    if (i.group && seen.indexOf(i.group) === -1) seen.push(i.group);
+  }
+  const ordered = [];
+  for (const g of groupOrder) {
+    if (ordered.indexOf(g) === -1) ordered.push(g); // empty groups stay registered
+  }
+  for (const g of seen) {
+    if (ordered.indexOf(g) === -1) ordered.push(g);
+  }
+  return ordered;
+}
+
+function commitNewGroup() {
+  const g = (newGroupName || "").trim();
+  if (g && groupOrder.indexOf(g) === -1) {
+    groupOrder.push(g);
+    saveLS();
+    tab = g;
+  }
+  newGroupMode = false;
+  newGroupName = "";
+  invalidate();
+}
+
+function commitEdit() {
+  if (editItem) {
+    if (editName.trim()) editItem.name = editName.trim();
+    editItem.customIcon = editIcon.trim();
+    editItem.iconBg = editBg.trim();
+    touch(editItem);
+    ensureIcons();
+  }
+  editItem = null;
+  invalidate();
+}
+
+function tabsModel() {
+  const names = ["全部"].concat(groupList());
+  if (!names.includes(tab)) tab = "全部";
+  return names;
+}
+
+function moveGroup(g, delta) {
+  const arr = groupList();
+  const i = arr.indexOf(g);
+  const j = i + delta;
+  if (i === -1 || j < 0 || j >= arr.length) return;
+  arr.splice(j, 0, arr.splice(i, 1)[0]);
+  groupOrder = arr;
+  saveLS();
+  invalidate();
+}
+
+function assignGroup(it, g) {
+  it.group = g;
+  touch(it);
+  invalidate();
+}
+
+function commitGroup() {
+  if (groupingItem) {
+    groupingItem.group = (groupDraft || "").trim();
+    touch(groupingItem);
+  }
+  groupingItem = null;
+  invalidate();
+}
+
+function moveMenu(it) {
+  const list = [];
+  for (const g of groupList()) {
+    list.push({ label: g + (it.group === g ? " ✓" : ""), onClick: () => assignGroup(it, g) });
+  }
+  if (it.group) list.push({ label: "未分组", onClick: () => assignGroup(it, "") });
+  if (list.length) list.push({ separator: true });
+  list.push({
+    label: "新建分组…",
+    onClick: () => { groupingItem = it; groupDraft = it.group || ""; invalidate(); },
+  });
+  list.push({ label: "分组排序…", onClick: () => { sortGroupsOpen = true; invalidate(); } });
+  return list;
+}
+
+// ------------------------------ actions ------------------------------------
+
+
+async function launch(it) {
+  // count the attempt up-front so every launch is recorded
+  it.count = (it.count || 0) + 1;
+  it.lastLaunch = Date.now();
+  touch(it);
+  invalidate();
+  try {
+    if (it.kind === "url") {
+      await $metrix.openURL(it.url);
+    } else if (it.kind === "app") {
+      let token = it.app && it.app.token;
+      if (!token) {
+        appsPromise = null;
+        await ensureApps();
+        token = it.app && it.app.token;
+      }
+      if (!token) {
+        $metrix.toast("未找到应用「" + it.name + "」，请从「添加 → 已安装应用」重新添加");
+        return;
+      }
+      try {
+        await $metrix.system("shell.launchApp", { token });
+      } catch (e) {
+        // token may be stale (e.g. after a re-enumeration elsewhere): retry once
+        appsPromise = null;
+        await ensureApps();
+        token = it.app && it.app.token;
+        if (!token) throw e;
+        await $metrix.system("shell.launchApp", { token });
+      }
+    } else {
+      await $metrix.openPath(it.path);
+    }
+  } catch (e) {
+    $metrix.toast("启动失败：" + msg(e));
+  }
+}
+
+function addPathItem(p) {
+  const path = String(p);
+  if (items.some((i) => i.kind === "path" && i.path === path)) return false;
+  items.push({
+    id: uid(), kind: "path", name: displayName(baseName(path)), path,
+    order: nextOrder(), count: 0, pinned: false, addedAt: Date.now(),
+  });
+  return true;
+}
+
+function addPaths(paths, source, retain) {
+  let added = 0;
+  for (const p of paths || []) if (addPathItem(p)) added++;
+  if (added > 0) {
+    touchAll();
+    invalidate();
+    ensureIcons();
+    $metrix.toast(source + " " + added + " 项");
+  }
+  // retain only user-granted paths (drop / file dialog); declared-permission
+  // paths (directory scan) stay authorized without it and would reject the batch
+  try {
+    if (retain && (paths || []).length && $metrix.files && $metrix.files.retain) {
+      $metrix.files.retain(paths).catch((e) => $metrix.log("retain failed:", msg(e)));
+    }
+  } catch (e) { /* older host */ }
+}
+
+function removeItem(it) {
+  items = items.filter((i) => i.id !== it.id);
+  dropItem(it);
+  invalidate();
+  if (it.kind === "path" && $metrix.files && $metrix.files.release) {
+    $metrix.files.release([it.path]).catch(() => {});
+  }
+}
+
+function togglePin(it) {
+  it.pinned = !it.pinned;
+  touch(it);
+  invalidate();
+}
+
+async function copyRef(it) {
+  const text = it.kind === "url" ? it.url : (it.path || it.name);
+  try {
+    await navigator.clipboard.write([new ClipboardItem({ "text/plain": new Blob([text], { type: "text/plain" }) })]);
+    $metrix.toast("已复制");
+  } catch (e) {
+    $metrix.toast("复制失败：" + msg(e));
+  }
+}
+
+function clearAll() {
+  items = [];
+  searchQ = "";
+  tab = "全部";
+  confirmClear = false;
+  markClear();
+  invalidate();
+}
+
+
+function onDrop(ev) {
+  if (!ev || ev.kind !== "files") {
+    if (ev && ev.kind === "local" && dropOn) dropOn = null; // local reorder drop missed every tile
+    invalidate();
+    return;
+  }
+  addPaths(ev.paths || [], "拖入", true);
+}
+
+// ------------------------------ UI -----------------------------------------
+
+function h(type, props) {
+  return { type, props: props || {}, children: Array.prototype.slice.call(arguments, 2).flat().filter((c) => c !== null && c !== undefined) };
+}
+
+// demo-faithful pastel palette (bg, glyph color)
+const PALETTE = [
+  ["#edf1eb", "#4d916b"],
+  ["#eaf0f7", "#4388bd"],
+  ["#eceef0", "#515d69"],
+  ["#f5f0e4", "#ba9854"],
+  ["#eeedef", "#34343a"],
+  ["#f0ecf7", "#8065ac"],
+  ["#f7eeeb", "#bd7967"],
+];
+
+function paletteIndex(id) {
+  const str = String(id);
+  let h = 0;
+  for (let i = 0; i < str.length; i++) h = (h + str.charCodeAt(i)) % 997;
+  return h % PALETTE.length;
+}
+
+function tileIcon(it, idx) {
+  const size = 39;
+  if (it.customIcon) {
+    const bg = it.iconBg || PALETTE[idx % PALETTE.length][0];
+    return h("Box", { width: size, height: size, radius: 11, background: bg, alignItems: "center", justify: "center" },
+      h("Icon", { name: it.customIcon }));
+  }
+  if (it.icon) return h("Image", { src: it.icon, width: size, height: size, radius: 11 });
+  // fallback: pastel rounded square with the item's initial (or tinted by user color)
+  const bg = it.iconBg || PALETTE[idx % PALETTE.length][0];
+  const fg = PALETTE[idx % PALETTE.length][1];
+  return h("Box", { width: size, height: size, radius: 11, background: bg, alignItems: "center", justify: "center" },
+    h("Text", { text: (it.name || "?").charAt(0).toUpperCase(), fontSize: 16, bold: true, tw: "text-[#" + fg.slice(1) + "]" }));
+}
+
+// move one visible position forward/backward (grid has no native drag; keep
+// reordering available via the context menu)
+function moveStep(it, delta) {
+  const vis = filteredItems();
+  const idx = vis.findIndex((i) => i.id === it.id);
+  if (idx === -1) return;
+  const to = idx + delta;
+  if (to < 0 || to >= vis.length) return;
+  applyReorder([idx], to);
+}
+
+function tileMenu(it) {
+  const menu = [{ label: "打开", onClick: () => launch(it) }];
+  if (it.kind === "path") {
+    menu.push({
+      label: "在文件夹中显示",
+      onClick: async () => {
+        try { await $metrix.showItemInFolder(it.path); }
+        catch (e) { $metrix.toast("失败：" + msg(e)); }
+      },
+    });
+  }
+  menu.push({ label: "重命名…", onClick: () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; invalidate(); } });
+  menu.push({ label: "选择图标…", onClick: () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; invalidate(); } });
+  menu.push({ label: it.pinned ? "取消置顶" : "置顶", onClick: () => togglePin(it) });
+  menu.push({ label: "移动到分组", items: moveMenu(it) });
+  menu.push({
+    label: "排列",
+    items: [
+      { label: "前移一位", onClick: () => moveStep(it, -1) },
+      { label: "后移一位", onClick: () => moveStep(it, 1) },
+    ],
+  });
+  if (it.kind !== "app") menu.push({ label: it.kind === "url" ? "复制网址" : "复制路径", onClick: () => copyRef(it) });
+  menu.push({ label: "移除", onClick: () => removeItem(it) });
+  return menu;
+}
+
+// chrome-less tile: transparent, light-gray hover, icon + small gray label
+function tile(it, idx) {
+  const inputs = env.inputs || {};
+  const bits = [];
+  if (inputs.showCount) bits.push("启动 " + (it.count || 0) + " 次");
+  const children = [
+    tileIcon(it, idx),
+    h("Text", { text: it.name, fontSize: 10, maxLines: 1, tw: it.unavailable ? UI.dimTw : UI.nameTw }),
+  ];
+  if (bits.length) children.push(h("Text", { text: bits.join(" · "), fontSize: 9, maxLines: 1, tw: UI.mutedTw }));
+  return h("Box",
+    {
+      key: it.id,
+      radius: 9,
+      ...(dropOn === it.id ? { background: UI.tileDrop } : {}),
+      hover: { background: UI.hover },
+      pressed: { background: UI.pressed },
+      drag: { id: it.id },
+      onClick: () => launch(it),
+      contextMenu: tileMenu(it),
+      onDragOver: (ev) => {
+        const over = !!(ev && ev.over);
+        if (over && dropOn !== it.id) {
+          dropOn = it.id;
+          invalidate();
+        } else if (!over && dropOn === it.id) {
+          dropOn = null;
+          invalidate();
+        }
+      },
+      onDrop: (ev) => {
+        if (dropOn === it.id) dropOn = null;
+        const dragId = ev && ev.kind === "local" && ev.value && ev.value.id;
+        if (dragId && dragId !== it.id) {
+          const vis = filteredItems();
+          const from = vis.findIndex((i) => i.id === dragId);
+          const tIdx = vis.findIndex((i) => i.id === it.id);
+          if (from !== -1 && tIdx !== -1) {
+            const remaining = vis.filter((_, idx) => idx !== from);
+            let at = remaining.findIndex((i) => i.id === it.id);
+            if (from < tIdx) at += 1; // dragging down: land after the target
+            if (at !== -1) applyReorder([from], at);
+          }
+        }
+        invalidate();
+      },
+    },
+    h("Column", { padding: 9, paddingTop: 10, gap: 8, alignItems: "center" }, children)
+  );
+}
+
+// dashed "＋ 添加" grid tile, like the demo's last cell
+
+
+function gridView(children) {
+  if (!children.length) return null;
+  const vw = env.viewport ? env.viewport.width : 0;
+  const cols = Math.max(4, vw ? Math.floor((vw - 50) / 96) : 5);
+  return h("Scroll", { grow: 1, minHeight: 0, dropFiles: true, onDrop },
+    h("Grid", { columns: cols, gap: 5, padding: 2 }, children)
+  );
+}
+
+function emptyState() {
+  if (!loaded) {
+    return h("Column", { grow: 1, alignItems: "center", justify: "center", padding: 28, dropFiles: true, onDrop },
+      h("Text", { text: "正在读取数据库…", fontSize: 12, tw: UI.dimTw }));
+  }
+  if (searchQ) {
+    return h("Column", { grow: 1, alignItems: "center", justify: "center", padding: 28, dropFiles: true, onDrop },
+      h("Text", { text: "没有找到结果", fontSize: 12, tw: UI.dimTw }));
+  }
+  return h("Column", { grow: 1, alignItems: "center", justify: "center", gap: 6, padding: 28, dropFiles: true, onDrop },
+    h("Text", { text: "还没有启动项", fontSize: 12, tw: UI.dimTw }),
+    h("Text", { text: "把应用、文件或文件夹拖进面板", fontSize: 11, tw: UI.dimTw }));
+}
+
+// demo-style tab strip; every tab is a local-drag drop target, so a tile
+// can be dropped onto a group tab to assign it
+function tabsRow() {
+  const names = tabsModel();
+  if (names.length < 2) return null;
+  return h("Row", { gap: 4, alignItems: "center" },
+    names.map((n) => {
+      const selected = n === tab;
+      const drop = dropTab === n;
+      return h("Box", {
+        key: "tb-" + n,
+        radius: 8, padding: 5, paddingLeft: 10, paddingRight: 10,
+        ...(drop ? { background: "accentSubtle" } : {}),
+        hover: { background: UI.hover },
+        pressed: { background: UI.pressed },
+        tooltip: "拖拽磁贴到这里完成分组",
+        onClick: () => { tab = n; invalidate(); },
+        onDragOver: (ev) => {
+          const over = !!(ev && ev.over);
+          if (over && dropTab !== n) {
+            dropTab = n;
+            invalidate();
+          } else if (!over && dropTab === n) {
+            dropTab = null;
+            invalidate();
+          }
+        },
+        onDrop: (ev) => {
+          if (dropTab === n) dropTab = null;
+          const dragId = ev && ev.kind === "local" && ev.value && ev.value.id;
+          if (dragId) {
+            const it = items.find((i) => i.id === dragId);
+            if (it) {
+              it.group = n === "全部" ? "" : n;
+              touch(it);
+              tab = n; // follow the tile into its new group view
+            }
+          }
+          invalidate();
+        },
+      },
+        h("Text", {
+          text: n, fontSize: 12, maxLines: 1, bold: selected || drop,
+          tw: drop ? "text-accentText" : (selected ? UI.tabSelTw : UI.tabUnTw),
+        }));
+    })
+  );
+}
+
+function cardRow(children) {
+  return h("Box", { radius: 9, background: UI.cardBg, border: [1, UI.cardBorder] },
+    h("Row", { padding: 10, gap: 8, alignItems: "center" }, children));
+}
+
+function mainView() {
+  const list = filteredItems();
+  // demo-style search row: icon + input + ESC hint, underline via Divider
+  const searchRow = h("Column", { gap: 0, marginBottom: 14 },
+    h("Row", { gap: 11, alignItems: "center", padding: 0, paddingLeft: 5, paddingRight: 5, paddingBottom: 12 },
+      h("Text", { text: "⌕", fontSize: 19, tw: UI.dimTw }),
+      h("TextInput", {
+        value: searchQ, placeholder: "搜索...",
+        placeholderColor: UI.dimHex, fontSize: 13, background: UI.panelBg,
+        tw: "border-[#00000000]",
+        grow: 1, fillWidth: true,
+        onChange: (v) => { searchQ = v || ""; invalidate(); },
+        onSubmit: () => { if (list.length) launch(list[0]); },
+      }),
+      h("Text", { text: "ESC", fontSize: 10, tw: UI.dimTw })
+    ),
+    h("Divider", {})
+  );
+
+  const content = h("Column", { grow: 1, minHeight: 0, gap: 10 });
+  const push = (n) => { if (n) content.children.push(n); };
+  if (groupingItem) {
+    push(cardRow([
+      h("Text", { text: "「" + groupingItem.name + "」的分组：", fontSize: 12, tw: UI.cardTextTw }),
+      h("TextInput", {
+        value: groupDraft, placeholder: "输入分组名称，留空为未分组",
+        onChange: (v) => { groupDraft = v || ""; },
+        onSubmit: () => commitGroup(),
+      }),
+      h("PrimaryButton", { text: "确定", onClick: () => commitGroup() }),
+      h("Button", { text: "取消", onClick: () => { groupingItem = null; invalidate(); } })
+    ]));
+  }
+  if (newGroupMode) {
+    push(cardRow([
+      h("Text", { text: "新分组名称：", fontSize: 12, tw: UI.cardTextTw }),
+      h("TextInput", {
+        value: newGroupName, placeholder: "输入分组名称",
+        grow: 1, fillWidth: true,
+        onChange: (v) => { newGroupName = v || ""; },
+        onSubmit: () => commitNewGroup(),
+      }),
+      h("PrimaryButton", { text: "确定", onClick: () => commitNewGroup() }),
+      h("Button", { text: "取消", onClick: () => { newGroupMode = false; invalidate(); } })
+    ]));
+  }
+  if (editItem) {
+    push(h("Box", { radius: 9, background: UI.cardBg, border: [1, UI.cardBorder] },
+      h("Column", { padding: 10, gap: 8 },
+        h("Row", { gap: 8, alignItems: "center" },
+          h("TextInput", {
+            value: editName, grow: 1, fillWidth: true, background: UI.panelBg,
+            onChange: (v) => { editName = v || ""; },
+            onSubmit: () => commitEdit(),
+          }),
+          h("PrimaryButton", { text: "确定", onClick: () => commitEdit() }),
+          h("Button", { text: "取消", onClick: () => { editItem = null; invalidate(); } })),
+        h("Row", { gap: 8, alignItems: "center" },
+          h("Text", { text: "图标", fontSize: 12, tw: UI.cardTextTw }),
+          h("TextInput", {
+            value: editIcon, placeholder: "Iconify 名称（如 ri:chrome-line），留空为默认",
+            placeholderColor: UI.dimHex, grow: 1, fillWidth: true, background: UI.panelBg,
+            onChange: (v) => { editIcon = v || ""; },
+            onSubmit: () => commitEdit(),
+          })),
+        h("Row", { gap: 8, alignItems: "center" },
+          h("Text", { text: "底色", fontSize: 12, tw: UI.cardTextTw }),
+          h("ColorPicker", {
+            value: editBg || "#EAF0F7",
+            onChange: (v) => { editBg = typeof v === "string" ? v : ""; invalidate(); },
+          }),
+          h("Button", { text: "清除底色", onClick: () => { editBg = ""; invalidate(); } }))
+      )));
+  }
+  if (sortGroupsOpen) {
+    const gs = groupList();
+    const rows = gs.map((g, i) => h("Row", { key: "go-" + g, gap: 6, alignItems: "center" },
+      h("Text", { text: String(i + 1) + ". " + g, fontSize: 12, grow: 1, tw: UI.cardTextTw }),
+      h("Button", { text: "↑", disabled: i === 0, onClick: () => moveGroup(g, -1) }),
+      h("Button", { text: "↓", disabled: i === gs.length - 1, onClick: () => moveGroup(g, 1) })
+    ));
+    push(h("Box", { radius: 9, background: UI.cardBg, border: [1, UI.cardBorder] },
+      h("Column", { padding: 10, gap: 8 },
+        h("Text", { text: "分组排序（优先级从上到下）", fontSize: 12, tw: UI.cardTextTw }),
+        h("Column", { gap: 6 }, rows),
+        h("Row", { gap: 8, alignItems: "center" },
+          h("Spacer"),
+          h("Button", { text: "完成", onClick: () => { sortGroupsOpen = false; invalidate(); } }))
+      )));
+  }
+  if (confirmClear) {
+    push(cardRow([
+      h("Text", { text: "确认移除全部 " + items.length + " 项？", fontSize: 12, tw: UI.cardTextTw }),
+      h("Spacer"),
+      h("Button", { text: "取消", onClick: () => { confirmClear = false; invalidate(); } }),
+      h("PrimaryButton", { text: "清空", onClick: clearAll })
+    ]));
+  }
+
+  const tabs = tabsRow();
+  if (tabs) push(tabs);
+
+  if (list.length) {
+    push(gridView(list.map((it, i) => tile(it, i))));
+  } else {
+    push(emptyState());
+  }
+
+  return h("Column", {
+    preferredWidth: 510, preferredHeight: 430,
+    padding: 22, paddingLeft: 25, paddingRight: 25, paddingBottom: 20,
+    background: UI.panelBg, border: [1, UI.panelBorder], radius: 17,
+    fill: true, minHeight: 0,
+    dropFiles: true, onDrop,
+    contextMenu: [
+      { label: "添加分组…", onClick: () => { newGroupMode = true; invalidate(); } },
+      { label: "分组排序…", disabled: groupList().length < 2, onClick: () => { sortGroupsOpen = true; invalidate(); } },
+      { label: "清空全部…", disabled: !items.length, onClick: () => { confirmClear = true; invalidate(); } },
+    ],
+    shortcuts: { "Escape": () => { searchQ = ""; confirmClear = false; groupingItem = null; sortGroupsOpen = false; newGroupMode = false; editItem = null; invalidate(); } },
+  }, [searchRow, content]);
+}
+
+
+function trayModel() {
+  // tray menu is not affected by the panel search box
+  const top = sortedItems().filter((i) => !i.unavailable).slice(0, TOP_MENU);
+  const menu = top.map((it) => ({ label: (it.pinned ? "★ " : "") + it.name, onClick: () => launch(it) }));
+  if (top.length) menu.push({ separator: true });
+  menu.push({ label: "打开快速启动", onClick: () => $metrix.panel.open() });
+  if (debugReport) {
+    return { title: String(debugReport).slice(0, 60), icon: "ri:rocket-line", menu };
+  }
+  return {
+    icon: "ri:rocket-line",
+    tooltip: "快速启动 · " + items.length + " 项",
+    menu,
+    dropFiles: true,
+    onDrop,
+  };
+}
+
+export default {
+  render(env_) {
+    env = env_ || env;
+    try {
+      darkMode = !!(typeof globalThis.matchMedia === "function" &&
+        globalThis.matchMedia("(prefers-color-scheme: dark)").matches);
+    } catch (e) { /* keep previous */ }
+    applyPalette();
+    // bootstrap() is driven by the awaited lifecycle "start" hook; render is
+    // synchronous and must not start SQLite I/O that would be canceled
+    const inner = mainView();
+    return {
+      tray: trayModel(),
+      panel: inner,
+    };
+  },
+
+  async event(name, payload) {
+    if (name === "debug-sql") {
+      // declared async and awaited: SQLite I/O must live inside the hook's
+      // own context, fire-and-forget chains get "context canceled"
+      let report;
+      try {
+        const d = await $metrix.sqlite.open(DB_NAME);
+        report = "open:ok;";
+        try {
+          await d.prepare(
+            "CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, kind TEXT NOT NULL, name TEXT NOT NULL," +
+            " path TEXT, url TEXT, grp TEXT NOT NULL DEFAULT '', ord INTEGER NOT NULL DEFAULT -1," +
+            " count INTEGER NOT NULL DEFAULT 0, pinned INTEGER NOT NULL DEFAULT 0," +
+            " added_at INTEGER NOT NULL DEFAULT 0, last_launch INTEGER NOT NULL DEFAULT 0)"
+          ).run();
+          report += "create:ok;";
+        } catch (e) { report += "create:" + msg(e) + ";"; }
+        try {
+          await d.prepare("INSERT OR REPLACE INTO items (id, kind, name, path, url, grp, ord, count, pinned, added_at, last_launch) VALUES ('__dbg', 'path', '__dbg', 'C:/__dbg', null, '', -1, 0, 0, 0, 0)").run();
+          report += "insert:ok;";
+        } catch (e) { report += "insert:" + msg(e) + ";"; }
+        try {
+          await d.prepare("DELETE FROM items WHERE id = '__dbg'").run();
+          report += "count:" + String(await d.prepare("SELECT COUNT(*) AS c FROM items").first("c")) + ";";
+          if (items.some((i) => i.id === "__dbg")) {
+            items = items.filter((i) => i.id !== "__dbg");
+            saveLS();
+          }
+        } catch (e) { report += "count:" + msg(e) + ";"; }
+      } catch (e) {
+        report = "open:" + msg(e);
+      }
+      debugReport = report;
+      $metrix.log("debug-sql:", report);
+      invalidate();
+    } else if (name === "import-items") {
+      // wait for bootstrap so imported rows are not wiped by the async load
+      await bootstrap();
+      const list = (payload && payload.items) || [];
+      let added = 0;
+      for (const raw of list) {
+        if (!raw || !raw.kind || !raw.name) continue;
+        const it = {
+          id: typeof raw.id === "string" && raw.id ? raw.id : uid(),
+          kind: raw.kind === "app" ? "app" : (raw.kind === "url" ? "url" : "path"),
+          name: String(raw.name),
+          path: typeof raw.path === "string" ? raw.path : undefined,
+          url: typeof raw.url === "string" ? raw.url : undefined,
+          group: typeof raw.group === "string" ? raw.group : "",
+          order: nextOrder(), count: Number(raw.count) || 0, pinned: !!raw.pinned,
+          addedAt: Date.now(), lastLaunch: 0,
+        };
+        const dup = items.some((i) => i.kind === it.kind && (it.kind === "url" ? i.url === it.url : i.path === it.path));
+        if (dup) continue;
+        items.push(it);
+        added++;
+      }
+      if (added) {
+        touchAll();
+        invalidate();
+        await ensureIcons();
+      }
+      debugReport = "import:" + added;
+      $metrix.log("import-items:", debugReport);
+      invalidate();
+    } else if (name === "debug-clear") {
+      debugReport = null;
+      invalidate();
+    } else if (name === "lifecycle" && payload && payload.type === "start") {
+      // awaited: bootstrap opens SQLite inside the start hook's live context
+      try {
+        const mq = globalThis.matchMedia && globalThis.matchMedia("(prefers-color-scheme: dark)");
+        if (mq) {
+          darkMode = !!mq.matches;
+          applyPalette();
+          const onTheme = (e) => {
+            darkMode = !!(e && e.matches);
+            applyPalette();
+            invalidate();
+          };
+          if (mq.addEventListener) mq.addEventListener("change", onTheme);
+          else if (mq.addListener) mq.addListener(onTheme);
+        }
+      } catch (e) { /* match-media unavailable */ }
+      try {
+        const isDark = await $metrix.system("theme.isDark");
+        if (typeof isDark === "boolean" && isDark !== darkMode) {
+          darkMode = isDark;
+          applyPalette();
+          invalidate();
+        }
+      } catch (e) { /* theme query unavailable */ }
+      await bootstrap();
+      if (items.some((i) => i.kind === "app")) {
+        await ensureApps();
+      }
+      await ensureIcons();
+    }
+  },
+};
+]]></script>
+</bar>
