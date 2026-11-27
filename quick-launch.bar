@@ -41,9 +41,19 @@ let loaded = false;
 let seq = 0;
 let env = {}; // latest render env (inputs, viewport)
 let searchQ = "";
+let confirmClear = false;
 let dropOn = null;       // tile id currently highlighted as local-drag drop target
 let tab = "全部";         // selected group tab
+let groupingItem = null; // item pending a group assignment
+let groupDraft = "";
 let dropTab = null;         // group tab currently highlighted as drop target
+let editItem = null;        // item being renamed / icon-edited
+let editName = "";
+let editIcon = "";
+let editBg = "";
+let newGroupMode = false;
+let newGroupName = "";
+let sortGroupsOpen = false; // group priority editor
 let groupOrder = [];        // persisted group priority
 let debugReport = null;  // set by the debug-sql event (temporary diagnostics)
 let darkMode = false;    // follows system prefers-color-scheme
@@ -56,7 +66,6 @@ function applyPalette() {
     nameTw: "text-[#D6D7DA]", mutedTw: "text-[#8E8F95]", dimTw: "text-[#77787E]",
     dimHex: "#77787E",
     cardBg: "#26272B", cardBorder: "#34353A", cardTextTw: "text-[#C9CACD]",
-    menuBg: "#26272B", menuBorder: "#3A3B40", menuHover: "#333438", menuTextTw: "text-[#C9CACD]",
     tileDrop: "#26303D", tabDrop: "#26272B",
     tabSelTw: "text-[#ECECEC]", tabUnTw: "text-[#9A9AA0]",
     searchBg: "#1E1F23",
@@ -66,7 +75,6 @@ function applyPalette() {
     nameTw: "text-[#73747A]", mutedTw: "text-[#A5A5AA]", dimTw: "text-[#B2B2B6]",
     dimHex: "#B2B2B6",
     cardBg: "#F6F6F7", cardBorder: "#E9E9EB", cardTextTw: "text-[#555555]",
-    menuBg: "#FFFFFF", menuBorder: "#E9E9EB", menuHover: "#F1F1F2", menuTextTw: "text-[#555555]",
     tileDrop: "#E3EDFB", tabDrop: "#F0F0F1",
     tabSelTw: "text-[#292A2E]", tabUnTw: "text-[#73747A]",
     searchBg: "#FAFAFA",
@@ -452,7 +460,29 @@ function groupList() {
   return ordered;
 }
 
+function commitNewGroup() {
+  const g = (newGroupName || "").trim();
+  if (g && groupOrder.indexOf(g) === -1) {
+    groupOrder.push(g);
+    saveLS();
+    tab = g;
+  }
+  newGroupMode = false;
+  newGroupName = "";
+  invalidate();
+}
 
+function commitEdit() {
+  if (editItem) {
+    if (editName.trim()) editItem.name = editName.trim();
+    editItem.customIcon = editIcon.trim();
+    editItem.iconBg = editBg.trim();
+    touch(editItem);
+    ensureIcons();
+  }
+  editItem = null;
+  invalidate();
+}
 
 function tabsModel() {
   const showAll = !(env.inputs && env.inputs.showAllTab === false);
@@ -480,8 +510,46 @@ function moveGroupTo(dragged, target) {
   invalidate();
 }
 
+function moveGroup(g, delta) {
+  const arr = groupList();
+  const i = arr.indexOf(g);
+  const j = i + delta;
+  if (i === -1 || j < 0 || j >= arr.length) return;
+  arr.splice(j, 0, arr.splice(i, 1)[0]);
+  groupOrder = arr;
+  saveLS();
+  invalidate();
+}
 
+function assignGroup(it, g) {
+  it.group = g;
+  touch(it);
+  invalidate();
+}
 
+function commitGroup() {
+  if (groupingItem) {
+    groupingItem.group = (groupDraft || "").trim();
+    touch(groupingItem);
+  }
+  groupingItem = null;
+  invalidate();
+}
+
+function moveMenu(it) {
+  const list = [];
+  for (const g of groupList()) {
+    list.push({ label: g + (it.group === g ? " ✓" : ""), onClick: () => assignGroup(it, g) });
+  }
+  if (it.group) list.push({ label: "未分组", onClick: () => assignGroup(it, "") });
+  if (list.length) list.push({ separator: true });
+  list.push({
+    label: "新建分组…",
+    onClick: () => { groupingItem = it; groupDraft = it.group || ""; invalidate(); },
+  });
+  list.push({ label: "分组排序…", onClick: () => { sortGroupsOpen = true; invalidate(); } });
+  return list;
+}
 
 // ------------------------------ actions ------------------------------------
 
@@ -583,6 +651,14 @@ async function copyRef(it) {
   }
 }
 
+function clearAll() {
+  items = [];
+  searchQ = "";
+  tab = "全部";
+  confirmClear = false;
+  markClear();
+  invalidate();
+}
 
 
 function onDrop(ev) {
@@ -635,10 +711,41 @@ function tileIcon(it, idx) {
 
 // move one visible position forward/backward (grid has no native drag; keep
 // reordering available via the context menu)
+function moveStep(it, delta) {
+  const vis = filteredItems();
+  const idx = vis.findIndex((i) => i.id === it.id);
+  if (idx === -1) return;
+  const to = idx + delta;
+  if (to < 0 || to >= vis.length) return;
+  applyReorder([idx], to);
+}
 
-
-
-// styled popover menu anchored to the right-clicked node
+function tileMenu(it) {
+  const menu = [{ label: "打开", onClick: () => launch(it) }];
+  if (it.kind === "path") {
+    menu.push({
+      label: "在文件夹中显示",
+      onClick: async () => {
+        try { await $metrix.showItemInFolder(it.path); }
+        catch (e) { $metrix.toast("失败：" + msg(e)); }
+      },
+    });
+  }
+  menu.push({ label: "重命名…", onClick: () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; invalidate(); } });
+  menu.push({ label: "选择图标…", onClick: () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; invalidate(); } });
+  menu.push({ label: it.pinned ? "取消置顶" : "置顶", onClick: () => togglePin(it) });
+  menu.push({ label: "移动到分组", items: moveMenu(it) });
+  menu.push({
+    label: "排列",
+    items: [
+      { label: "前移一位", onClick: () => moveStep(it, -1) },
+      { label: "后移一位", onClick: () => moveStep(it, 1) },
+    ],
+  });
+  if (it.kind !== "app") menu.push({ label: it.kind === "url" ? "复制网址" : "复制路径", onClick: () => copyRef(it) });
+  menu.push({ label: "移除", onClick: () => removeItem(it) });
+  return menu;
+}
 
 // chrome-less tile: transparent, light-gray hover, icon + small gray label
 function tile(it, idx) {
@@ -659,6 +766,7 @@ function tile(it, idx) {
       pressed: { background: UI.pressed },
       drag: { type: "tile", id: it.id },
       onClick: () => launch(it),
+      contextMenu: tileMenu(it),
       onDragOver: (ev) => {
         const over = !!(ev && ev.over);
         if (over && dropOn !== it.id) {
@@ -686,10 +794,7 @@ function tile(it, idx) {
         invalidate();
       },
     },
-    h("Column", {
-      padding: 9, paddingTop: 10, gap: 8, alignItems: "center",
-      onClick: () => launch(it),
-    }, children)
+    h("Column", { padding: 9, paddingTop: 10, gap: 8, alignItems: "center" }, children)
   );
 }
 
@@ -775,6 +880,10 @@ function tabsRow() {
   );
 }
 
+function cardRow(children) {
+  return h("Box", { radius: 9, background: UI.cardBg, border: [1, UI.cardBorder] },
+    h("Row", { padding: 10, gap: 8, alignItems: "center" }, children));
+}
 
 function mainView() {
   const list = filteredItems();
@@ -797,6 +906,83 @@ function mainView() {
 
   const content = h("Column", { grow: 1, minHeight: 0, gap: 10 });
   const push = (n) => { if (n) content.children.push(n); };
+  if (groupingItem) {
+    push(cardRow([
+      h("Text", { text: "「" + groupingItem.name + "」的分组：", fontSize: 12, tw: UI.cardTextTw }),
+      h("TextInput", {
+        value: groupDraft, placeholder: "输入分组名称，留空为未分组",
+        onChange: (v) => { groupDraft = v || ""; },
+        onSubmit: () => commitGroup(),
+      }),
+      h("PrimaryButton", { text: "确定", onClick: () => commitGroup() }),
+      h("Button", { text: "取消", onClick: () => { groupingItem = null; invalidate(); } })
+    ]));
+  }
+  if (newGroupMode) {
+    push(cardRow([
+      h("Text", { text: "新分组名称：", fontSize: 12, tw: UI.cardTextTw }),
+      h("TextInput", {
+        value: newGroupName, placeholder: "输入分组名称",
+        grow: 1, fillWidth: true,
+        onChange: (v) => { newGroupName = v || ""; },
+        onSubmit: () => commitNewGroup(),
+      }),
+      h("PrimaryButton", { text: "确定", onClick: () => commitNewGroup() }),
+      h("Button", { text: "取消", onClick: () => { newGroupMode = false; invalidate(); } })
+    ]));
+  }
+  if (editItem) {
+    push(h("Box", { radius: 9, background: UI.cardBg, border: [1, UI.cardBorder] },
+      h("Column", { padding: 10, gap: 8 },
+        h("Row", { gap: 8, alignItems: "center" },
+          h("TextInput", {
+            value: editName, grow: 1, fillWidth: true, background: UI.panelBg,
+            onChange: (v) => { editName = v || ""; },
+            onSubmit: () => commitEdit(),
+          }),
+          h("PrimaryButton", { text: "确定", onClick: () => commitEdit() }),
+          h("Button", { text: "取消", onClick: () => { editItem = null; invalidate(); } })),
+        h("Row", { gap: 8, alignItems: "center" },
+          h("Text", { text: "图标", fontSize: 12, tw: UI.cardTextTw }),
+          h("TextInput", {
+            value: editIcon, placeholder: "Iconify 名称（如 ri:chrome-line），留空为默认",
+            placeholderColor: UI.dimHex, grow: 1, fillWidth: true, background: UI.panelBg,
+            onChange: (v) => { editIcon = v || ""; },
+            onSubmit: () => commitEdit(),
+          })),
+        h("Row", { gap: 8, alignItems: "center" },
+          h("Text", { text: "底色", fontSize: 12, tw: UI.cardTextTw }),
+          h("ColorPicker", {
+            value: editBg || "#EAF0F7",
+            onChange: (v) => { editBg = typeof v === "string" ? v : ""; invalidate(); },
+          }),
+          h("Button", { text: "清除底色", onClick: () => { editBg = ""; invalidate(); } }))
+      )));
+  }
+  if (sortGroupsOpen) {
+    const gs = groupList();
+    const rows = gs.map((g, i) => h("Row", { key: "go-" + g, gap: 6, alignItems: "center" },
+      h("Text", { text: String(i + 1) + ". " + g, fontSize: 12, grow: 1, tw: UI.cardTextTw }),
+      h("Button", { text: "↑", disabled: i === 0, onClick: () => moveGroup(g, -1) }),
+      h("Button", { text: "↓", disabled: i === gs.length - 1, onClick: () => moveGroup(g, 1) })
+    ));
+    push(h("Box", { radius: 9, background: UI.cardBg, border: [1, UI.cardBorder] },
+      h("Column", { padding: 10, gap: 8 },
+        h("Text", { text: "分组排序（优先级从上到下）", fontSize: 12, tw: UI.cardTextTw }),
+        h("Column", { gap: 6 }, rows),
+        h("Row", { gap: 8, alignItems: "center" },
+          h("Spacer"),
+          h("Button", { text: "完成", onClick: () => { sortGroupsOpen = false; invalidate(); } }))
+      )));
+  }
+  if (confirmClear) {
+    push(cardRow([
+      h("Text", { text: "确认移除全部 " + items.length + " 项？", fontSize: 12, tw: UI.cardTextTw }),
+      h("Spacer"),
+      h("Button", { text: "取消", onClick: () => { confirmClear = false; invalidate(); } }),
+      h("PrimaryButton", { text: "清空", onClick: clearAll })
+    ]));
+  }
 
   const tabs = tabsRow();
   if (tabs) push(tabs);
@@ -808,12 +994,17 @@ function mainView() {
   }
 
   return h("Column", {
-    key: "root",
+    preferredWidth: 510, preferredHeight: 430,
     padding: 22, paddingLeft: 25, paddingRight: 25, paddingBottom: 20,
     background: UI.panelBg, border: [1, UI.panelBorder], radius: 17,
     fill: true, minHeight: 0,
     dropFiles: true, onDrop,
-    shortcuts: { "Escape": () => { searchQ = ""; invalidate(); } },
+    contextMenu: [
+      { label: "添加分组…", onClick: () => { newGroupMode = true; invalidate(); } },
+      { label: "分组排序…", disabled: groupList().length < 2, onClick: () => { sortGroupsOpen = true; invalidate(); } },
+      { label: "清空全部…", disabled: !items.length, onClick: () => { confirmClear = true; invalidate(); } },
+    ],
+    shortcuts: { "Escape": () => { searchQ = ""; confirmClear = false; groupingItem = null; sortGroupsOpen = false; newGroupMode = false; editItem = null; invalidate(); } },
   }, [searchRow, content]);
 }
 
@@ -847,13 +1038,9 @@ export default {
     // bootstrap() is driven by the awaited lifecycle "start" hook; render is
     // synchronous and must not start SQLite I/O that would be canceled
     const inner = mainView();
-    // wrapper owns the window preferred size
-    const panel = h("Column", {
-      fill: true, minHeight: 0, preferredWidth: 510, preferredHeight: 430,
-    }, inner);
     return {
       tray: trayModel(),
-      panel: panel,
+      panel: inner,
     };
   },
 
