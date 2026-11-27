@@ -777,17 +777,7 @@ function popoverNode() {
   }
   const rows = entries.map((m, i) => m.separator
     ? h("Divider", { key: "sep-" + i })
-    : h("Row", {
-        key: "mi-" + i,
-        radius: 5, padding: 9, paddingLeft: 10, paddingRight: 10,
-        hover: { background: UI.menuHover },
-        onClick: () => {
-          menuFor = null;
-          invalidate();
-          m.onClick();
-        },
-      },
-        h("Text", { text: m.label, fontSize: 12, tw: m.danger ? "text-[#C0554E]" : UI.menuTextTw })));
+    : Object.assign(m, { key: "mi-" + i }));
   return h("Popover", {
     open: true, anchor: menuFor,
     onDismiss: () => { menuFor = null; invalidate(); },
