@@ -46,6 +46,7 @@ let dropOn = null;       // tile id currently highlighted as local-drag drop tar
 let tab = "全部";         // selected group tab
 let groupingItem = null; // item pending a group assignment
 let groupDraft = "";
+let menuFor = null;         // id / "__root" of the node showing the styled popover menu
 let dropTab = null;         // group tab currently highlighted as drop target
 let editItem = null;        // item being renamed / icon-edited
 let editName = "";
@@ -66,6 +67,7 @@ function applyPalette() {
     nameTw: "text-[#D6D7DA]", mutedTw: "text-[#8E8F95]", dimTw: "text-[#77787E]",
     dimHex: "#77787E",
     cardBg: "#26272B", cardBorder: "#34353A", cardTextTw: "text-[#C9CACD]",
+    menuBg: "#26272B", menuBorder: "#3A3B40", menuHover: "#333438", menuTextTw: "text-[#C9CACD]",
     tileDrop: "#26303D", tabDrop: "#26272B",
     tabSelTw: "text-[#ECECEC]", tabUnTw: "text-[#9A9AA0]",
     searchBg: "#1E1F23",
@@ -75,6 +77,7 @@ function applyPalette() {
     nameTw: "text-[#73747A]", mutedTw: "text-[#A5A5AA]", dimTw: "text-[#B2B2B6]",
     dimHex: "#B2B2B6",
     cardBg: "#F6F6F7", cardBorder: "#E9E9EB", cardTextTw: "text-[#555555]",
+    menuBg: "#FFFFFF", menuBorder: "#E9E9EB", menuHover: "#F1F1F2", menuTextTw: "text-[#555555]",
     tileDrop: "#E3EDFB", tabDrop: "#F0F0F1",
     tabSelTw: "text-[#292A2E]", tabUnTw: "text-[#73747A]",
     searchBg: "#FAFAFA",
@@ -720,31 +723,80 @@ function moveStep(it, delta) {
   applyReorder([idx], to);
 }
 
-function tileMenu(it) {
-  const menu = [{ label: "打开", onClick: () => launch(it) }];
+function menuRow(label, onClick, danger) {
+  return h("Row", {
+    radius: 5, padding: 9, paddingLeft: 10, paddingRight: 10,
+    hover: { background: UI.menuHover },
+    onClick: () => {
+      menuFor = null;
+      invalidate();
+      onClick();
+    },
+  },
+    h("Text", { text: label, fontSize: 12, tw: danger ? "text-[#C0554E]" : UI.menuTextTw }));
+}
+
+function tileMenuItems(it) {
+  const items = [menuRow("打开", () => launch(it))];
   if (it.kind === "path") {
-    menu.push({
-      label: "在文件夹中显示",
-      onClick: async () => {
-        try { await $metrix.showItemInFolder(it.path); }
-        catch (e) { $metrix.toast("失败：" + msg(e)); }
-      },
-    });
+    items.push(menuRow("在文件夹中显示", async () => {
+      try { await $metrix.showItemInFolder(it.path); }
+      catch (e) { $metrix.toast("失败：" + msg(e)); }
+    }));
   }
-  menu.push({ label: "重命名…", onClick: () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; invalidate(); } });
-  menu.push({ label: "选择图标…", onClick: () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; invalidate(); } });
-  menu.push({ label: it.pinned ? "取消置顶" : "置顶", onClick: () => togglePin(it) });
-  menu.push({ label: "移动到分组", items: moveMenu(it) });
-  menu.push({
-    label: "排列",
-    items: [
-      { label: "前移一位", onClick: () => moveStep(it, -1) },
-      { label: "后移一位", onClick: () => moveStep(it, 1) },
-    ],
-  });
-  if (it.kind !== "app") menu.push({ label: it.kind === "url" ? "复制网址" : "复制路径", onClick: () => copyRef(it) });
-  menu.push({ label: "移除", onClick: () => removeItem(it) });
-  return menu;
+  items.push(menuRow("重命名…", () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; }));
+  items.push(menuRow("选择图标…", () => { editItem = it; editName = it.name; editIcon = it.customIcon || ""; editBg = it.iconBg || ""; }));
+  items.push(menuRow(it.pinned ? "取消置顶" : "置顶", () => togglePin(it)));
+  items.push(menuRow("分组…", () => { groupingItem = it; groupDraft = it.group || ""; }));
+  items.push(menuRow("前移一位", () => moveStep(it, -1)));
+  items.push(menuRow("后移一位", () => moveStep(it, 1)));
+  items.push({ separator: true });
+  items.push(menuRow("移除", () => removeItem(it), true));
+  return items;
+}
+
+function rootMenuItems() {
+  const groups = groupList();
+  return [
+    menuRow("添加分组…", () => { newGroupMode = true; newGroupName = ""; }),
+    menuRow("分组排序…", () => { sortGroupsOpen = true; }),
+    { separator: true },
+    menuRow("清空全部…", () => { confirmClear = true; }, items.length > 0),
+  ];
+}
+
+// styled popover menu anchored to the right-clicked node
+function popoverNode() {
+  if (!menuFor) return null;
+  let entries = null;
+  if (menuFor === "__root") entries = rootMenuItems();
+  else {
+    const it = items.find((i) => i.id === menuFor);
+    if (!it) { menuFor = null; return null; }
+    entries = tileMenuItems(it);
+  }
+  const rows = entries.map((m, i) => m.separator
+    ? h("Divider", { key: "sep-" + i })
+    : h("Row", {
+        key: "mi-" + i,
+        radius: 5, padding: 9, paddingLeft: 10, paddingRight: 10,
+        hover: { background: UI.menuHover },
+        onClick: () => {
+          menuFor = null;
+          invalidate();
+          m.onClick();
+        },
+      },
+        h("Text", { text: m.label, fontSize: 12, tw: m.danger ? "text-[#C0554E]" : UI.menuTextTw })));
+  return h("Popover", {
+    open: true, anchor: menuFor,
+    onDismiss: () => { menuFor = null; invalidate(); },
+  },
+    h("Box", {
+      background: UI.menuBg, border: [1, UI.menuBorder], radius: 9, padding: 5, minWidth: 150,
+      shadow: { x: 0, y: 8, blur: 25, spread: 0, color: "#0000001F" },
+    },
+      h("Column", { gap: 2 }, rows)));
 }
 
 // chrome-less tile: transparent, light-gray hover, icon + small gray label
@@ -766,7 +818,7 @@ function tile(it, idx) {
       pressed: { background: UI.pressed },
       drag: { type: "tile", id: it.id },
       onClick: () => launch(it),
-      contextMenu: tileMenu(it),
+      onRightClick: () => { menuFor = it.id; invalidate(); },
       onDragOver: (ev) => {
         const over = !!(ev && ev.over);
         if (over && dropOn !== it.id) {
@@ -994,17 +1046,18 @@ function mainView() {
   }
 
   return h("Column", {
-    preferredWidth: 510, preferredHeight: 430,
+    key: "root",
     padding: 22, paddingLeft: 25, paddingRight: 25, paddingBottom: 20,
     background: UI.panelBg, border: [1, UI.panelBorder], radius: 17,
     fill: true, minHeight: 0,
     dropFiles: true, onDrop,
-    contextMenu: [
-      { label: "添加分组…", onClick: () => { newGroupMode = true; invalidate(); } },
-      { label: "分组排序…", disabled: groupList().length < 2, onClick: () => { sortGroupsOpen = true; invalidate(); } },
-      { label: "清空全部…", disabled: !items.length, onClick: () => { confirmClear = true; invalidate(); } },
-    ],
-    shortcuts: { "Escape": () => { searchQ = ""; confirmClear = false; groupingItem = null; sortGroupsOpen = false; newGroupMode = false; editItem = null; invalidate(); } },
+    onRightClick: () => {
+      if (!menuFor) {
+        menuFor = "__root";
+        invalidate();
+      }
+    },
+    shortcuts: { "Escape": () => { searchQ = ""; confirmClear = false; groupingItem = null; sortGroupsOpen = false; newGroupMode = false; editItem = null; menuFor = null; invalidate(); } },
   }, [searchRow, content]);
 }
 
@@ -1038,9 +1091,15 @@ export default {
     // bootstrap() is driven by the awaited lifecycle "start" hook; render is
     // synchronous and must not start SQLite I/O that would be canceled
     const inner = mainView();
+    const pop = popoverNode();
+    // wrapper owns the window preferred size so opening the popover
+    // never changes the panel geometry
+    const panel = h("Column", {
+      fill: true, minHeight: 0, preferredWidth: 510, preferredHeight: 430,
+    }, inner, pop);
     return {
       tray: trayModel(),
-      panel: inner,
+      panel: panel,
     };
   },
 
